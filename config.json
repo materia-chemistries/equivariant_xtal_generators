@@ -1,0 +1,28 @@
+{
+    "num_epochs": 50,
+    "batch_size": 64,
+    "learning_rate": 1e-3,
+    "weight_decay": 1e-5,
+    "coords_loss": "periodic mse",
+    "node_class_loss": "ce",
+    "adj_matx_loss": "bce",
+    "alpha": 0.9,
+    "beta": 0,
+    "gamma": 5,
+    "encoder_weight_init": "kaiming normal",
+    "decoder_weight_init": "kaiming normal",
+    "max_num_atoms": 40,
+    "num_atom_types": 95,
+    "num_neighbors": 12,
+    "return_preds_targs":false,
+    "model": {
+        "alignn_layers": 0,
+        "gcn_layers": 1,
+        "atom_input_features": 92,
+        "edge_input_features": 80,
+        "triplet_input_features": 40,
+        "embedding_features": 64,
+        "hidden_features": 256,
+        "num_targets": 1
+    }
+}
