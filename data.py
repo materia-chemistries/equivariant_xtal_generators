@@ -3,6 +3,7 @@ import torch
 from dgl.data import DGLDataset
 from typing import List, Tuple, Sequence, Optional
 from pymatgen.core import Structure, Composition as PymatgenComposition
+from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from jarvis.core.atoms import Atoms
 from jarvis.core.specie import chem_data, get_node_attributes
 from torch.utils.data import Dataset
@@ -14,7 +15,7 @@ import os
 import time
 import pickle
 import psutil
-from data_utils import create_extended_graph, create_extended_adj, bin_coords
+from data_utils import StandardScalerTorch #create_extended_graph, create_extended_adj, bin_coords
 from graphs import atom_dgl_multigraph
 
 # def cifs_to_extended_graphs(cif_dir, 
@@ -228,9 +229,11 @@ from graphs import atom_dgl_multigraph
 #     return data_dict
 
 def cifs_to_graphs_w_shifts(cif_dir, 
+    structure_type = 'pymatgen',
     num_neighbors = 12, 
     radius = 8.0,
-    num_nodes_limit = 1401, 
+    num_nodes_limit = 1401,
+    scale_lattice = True, 
     train_cif_ids_list = None, 
     val_cif_ids_list = None, 
     load_storage_list=False, 
@@ -251,6 +254,7 @@ def cifs_to_graphs_w_shifts(cif_dir,
         edge_feats_lst: If meshgrid_nodes=True, list of tensors containing 1/0 to denote whether edge exists between nodes. Else, None.
         adj_matxs: list of adjacency matrices.
     '''
+    assert structure_type in ['jarvis', 'pymatgen']
     data_dict = {'train': defaultdict(list), 'val': defaultdict(list)}
     with open(os.path.join(cif_dir, "id_prop.csv"), "r") as f:
         reader = csv.reader(f)
@@ -261,43 +265,55 @@ def cifs_to_graphs_w_shifts(cif_dir,
     max_atomic_number_all = 0
     t0 = time.time()
     if load_storage_list==False:
-        for i, row in dat:
+        for i, row in enumerate(dat):
             if i%5000==0:
                 t1 = time.time()
                 print(i, t1-t0)
             cif_id, formation_energy, bandgap = row
-            if file_type == 'cif':
-                full_dir = os.path.join(cif_dir, cif_id)
+
+            full_dir = os.path.join(cif_dir, cif_id+'.cif')
+
+            if structure_type == 'jarvis':
                 structure = Atoms.from_cif(full_dir, use_cif2cell=False)
                 jarvis_comp = structure.composition.formula
                 pymatgen_comp = PymatgenComposition(jarvis_comp)
                 composition = str(pymatgen_comp.reduced_composition)
                 lattice_mat = structure.lattice_mat   
-                num_nodes = structure.frac_coords.shape[0]
-                targets = torch.tensor([formation_energy, bandgap])
+            elif structure_type == 'pymatgen':
+                s = Structure.from_file(full_dir)
+                s_prim = SpacegroupAnalyzer(s, symprec=1e-3, angle_tolerance=5).find_primitive()
+                structure = s_prim.get_reduced_structure(reduction_algo="niggli")
+                composition = str(structure.composition.reduced_composition)
+                lattice_mat = structure.lattice.matrix
+                lattice_params = structure.lattice.parameters
 
-                # exclude unit cells with more than threshold number of atoms
-                if num_nodes > num_nodes_limit:
-                    print('too large')
-                    continue
+            num_nodes = structure.frac_coords.shape[0]
+            targets = torch.tensor([float(formation_energy), float(bandgap)]).float()
 
-                #get graph
-                g, lg = atom_dgl_multigraph(structure=structure,neighbor_strategy="k-nearest",cutoff=8.0,max_neighbors=num_neighbors,atom_features="cgcnn",
-                                    id=cif_id,compute_line_graph = True,use_canonize = True)
+            # exclude unit cells with more than threshold number of atoms
+            if num_nodes > num_nodes_limit:
+                print('too large')
+                continue
 
+            #get graph
+            g, lg = atom_dgl_multigraph(structure=structure,neighbor_strategy="k-nearest",cutoff=8.0,max_neighbors=num_neighbors,atom_features="cgcnn",
+                                id=cif_id,compute_line_graph = True,use_canonize = True,structure_type=structure_type)
+            if structure_type == 'jarvis':
                 storage_list.append((g, lg, num_nodes, lattice_mat, composition, cif_id, targets))
-                max_atomic_number = torch.max(g.ndata['atomic_numbers']).item()
-                if num_nodes > max_nodes:
-                    max_nodes = num_nodes
-                if max_atomic_number > max_atomic_number_all:
-                    max_atomic_number_all = max_atomic_number
+            elif structure_type == 'pymatgen':
+                storage_list.append((g, lg, num_nodes, lattice_mat, lattice_params, composition, cif_id, targets))
+            max_atomic_number = torch.max(g.ndata['atomic_numbers']).item()
+            if num_nodes > max_nodes:
+                max_nodes = num_nodes
+            if max_atomic_number > max_atomic_number_all:
+                max_atomic_number_all = max_atomic_number
 
         print('max atomic number: {}'.format(max_atomic_number_all))
-        if save_dir is not None:
-            if os.path.exists(save_dir) == False:
-                os.makedirs(save_dir)
-            with open(os.path.join(save_dir, 'storage_list.pkl'), 'wb') as f:
-                pickle.dump(storage_list, f)
+        # if save_dir is not None:
+        #     if os.path.exists(save_dir) == False:
+        #         os.makedirs(save_dir)
+        #     with open(os.path.join(save_dir, 'storage_list.pkl'), 'wb') as f:
+        #         pickle.dump(storage_list, f)
 
     else:
         print('Loading storage_list.pkl')
@@ -316,7 +332,10 @@ def cifs_to_graphs_w_shifts(cif_dir,
     for idx, info in enumerate(storage_list):
         if idx%5000==0:
             print(idx)
-        g, lg, num_nodes, lattice_mat, composition, cif_id, targets = info
+        if structure_type == 'jarvis':
+            g, lg, num_nodes, lattice_mat, composition, cif_id, targets = info
+        elif structure_type == 'pymatgen':
+            g, lg, num_nodes, lattice_mat, lattice_params, composition, cif_id, targets = info
 
         if cif_id in train_cif_ids_list:
             dataset_type = 'train'
@@ -344,13 +363,29 @@ def cifs_to_graphs_w_shifts(cif_dir,
         data_dict[dataset_type]['graphs'].append(g)
         data_dict[dataset_type]['line_graphs'].append(lg)
         data_dict[dataset_type]['lattice_mats'].append(torch.tensor(lattice_mat).float())
+        if structure_type == 'pymatgen':
+            data_dict[dataset_type]['lattice_params'].append(torch.tensor(lattice_params).float())
         data_dict[dataset_type]['compositions'].append(composition)
         data_dict[dataset_type]['cif_ids'].append(cif_id)
         data_dict[dataset_type]['targets'].append(targets)
 
         check_ram_usage(idx)
 
+    if scale_lattice: 
+        scaler = StandardScalerTorch()
+        data_dict['train']['lattice_params'] = scale_params_list(data_dict['train']['lattice_params'], scaler, fit=True)
+        data_dict['val']['lattice_params'] = scale_params_list(data_dict['val']['lattice_params'], scaler, fit=False)
+        state = {"mean": scaler.mean, "std": scaler.std}
+        torch.save(state, os.path.join(save_dir, "lattice_scaler.pt"))
+        
     return data_dict
+
+def scale_params_list(params_list, scaler, fit=False):
+    X = torch.stack(params_list, dim=0)        # (N, 6)
+    if fit:                                    # only once on TRAIN set
+        scaler.fit(X)
+    Xz = scaler.transform(X)                   # standardized (N, 6)
+    return list(Xz.unbind(0))  
 
 def check_ram_usage(idx, threshold_percent=95.0):
     """Check RAM usage and return True if usage exceeds threshold."""

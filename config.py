@@ -16,6 +16,8 @@ class ALIGNNConfig(BaseSettings):
 
     alignn_layers: int = 4
     gcn_layers: int = 4
+    lattice_predictor_layers: int = 3
+    property_predictor_layers: int = 3
     atom_input_features: int = 92
     edge_input_features: int = 80
     triplet_input_features: int = 40
@@ -46,8 +48,8 @@ class TrainingConfig(BaseSettings):
     weight_decay: float = 1e-5
 
     coords_loss: Literal["mse", "mae", "huber", "interatomic distances", "periodic mse"] = "mse"
+    atoms_loss: Literal["bce", "ce"] = "ce"
     node_class_loss: str = "bce"
-    adj_matx_loss: str = "ce"
     lattice_loss: Literal["mse", "mae", "huber"] = "mae"
 
     alpha: float = 0.9
@@ -58,10 +60,12 @@ class TrainingConfig(BaseSettings):
     decoder_weight_init: Literal["xavier normal", "xavier uniform", "kaiming normal", "kaiming uniform"] = "xavier normal"
 
     max_num_atoms: int = 4
-    num_atom_types: int = 94
+    num_atom_types: int = 95
     weight_decay: float = 0
     learning_rate: float = 1e-2
     num_neighbors: int = 12
+    cartesian_radius: bool = True
+    lattice_type: Literal["matrix", "params", "scaled params"] = "scaled params"
 
     return_preds_targs: bool = False
 

@@ -123,13 +123,14 @@ class EGNNDatasetNormalized(Dataset):
 class EGNNGraphs(DGLDataset):
     """
     Dataset for EGNN and EGAE.
+    For Jarvis structures, comment out lattice params code.
     """
 
     def __init__(self, data_dict):
-        # self.coords = data_dict['atom_coords_lst']
         self.graphs = data_dict['graphs']
         self.line_graphs = data_dict['line_graphs']
         self.lattice_mats = data_dict['lattice_mats']
+        self.lattice_params = data_dict['lattice_params']
         self.compositions = data_dict['compositions']
         self.cif_ids = data_dict['cif_ids']
         self.targets = data_dict['targets']
@@ -142,11 +143,12 @@ class EGNNGraphs(DGLDataset):
         g = self.graphs[idx]
         lg = self.line_graphs[idx]
         lattice_mat = self.lattice_mats[idx]
+        lattice_params = self.lattice_params[idx]
         composition = self.compositions[idx]
         cif_id = self.cif_ids[idx]
         targets = self.targets[idx]
 
-        return g, lg, lattice_mat, composition, cif_id, targets
+        return g, lg, lattice_mat, lattice_params, composition, cif_id, targets
 
     @staticmethod
     def collate_line_graph(samples):
@@ -154,4 +156,6 @@ class EGNNGraphs(DGLDataset):
         graphs, line_graphs, lattice_mats, compositions, cif_ids, targets = map(list, zip(*samples))
         batched_graph = dgl.batch(graphs)
         batched_line_graph = dgl.batch(line_graphs)
-        return batched_graph, batched_line_graph, lattice_mats, compositions, cif_ids, targets
+        return batched_graph, batched_line_graph, lattice_mats, lattice_params, compositions, cif_ids, targets
+
+

@@ -53,10 +53,10 @@ def mae_perc_fn(pred, true, epsilon = 0.01):
     true_non_zeros = true[non_zero_mask]
 
     mae_zeros = torch.mean(torch.abs(pred_zeros - true_zeros))
-    mae_perc_zeros = 100*torch.mean(mae_zeros/(true_zeros+epsilon))
+    mae_perc_zeros = 100*torch.mean(torch.abs(pred_zeros - true_zeros)/(true_zeros+epsilon))
 
     mae_non_zeros = torch.mean(torch.abs(pred_non_zeros - true_non_zeros))
-    mae_perc_non_zeros = 100*torch.mean(mae_non_zeros/true_non_zeros)
+    mae_perc_non_zeros = 100*torch.mean(torch.abs(pred_non_zeros - true_non_zeros)/true_non_zeros)
 
     if torch.isnan(mae_zeros):
         mae_zeros = 0

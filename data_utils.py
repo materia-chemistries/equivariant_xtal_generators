@@ -182,3 +182,36 @@ def bin_coords(coords: np.ndarray, bin_width=0.01) -> np.ndarray:
         binned_features.append(one_hot)
 
     return np.concatenate(binned_features, axis=1)  # shape: (N, 3 * num_bins)
+
+def get_unscaled_lattice_params(lattice_params_pred, lattice_params, scaler):
+    unscaled_lattice_params_pred = scaler.inverse_transform(lattice_params_pred)
+    unscaled_lattice_params = scaler.inverse_transform(lattice_params)
+    lattice_lengths, lattice_angles = unscaled_lattice_params[..., :3], unscaled_lattice_params[..., 3:]
+    lattice_lengths_pred, lattice_angles_pred = unscaled_lattice_params_pred[..., :3], unscaled_lattice_params_pred[..., 3:]
+    return lattice_lengths_pred, lattice_angles_pred, lattice_lengths, lattice_angles
+
+class StandardScalerTorch:
+    def __init__(self, eps=1e-12):
+        self.mean = None
+        self.std  = None
+        self.eps = eps
+
+    def fit(self, X):                 # X: (N,6) tensor on CPU or GPU
+        m = X.mean(dim=0)
+        s = X.std(dim=0, unbiased=False).clamp_min(self.eps)
+        self.mean, self.std = m.detach(), s.detach()
+
+    def to(self, device):
+        self.mean = self.mean.to(device); self.std = self.std.to(device); return self
+
+    def transform(self, X):           # (N,6)
+        return (X - self.mean) / self.std
+
+    def inverse_transform(self, Z):   # (N,6)
+        return Z * self.std + self.mean
+
+    def state_dict(self):
+        return {"mean": self.mean, "std": self.std}
+
+    def load_state_dict(self, sd):
+        self.mean, self.std = sd["mean"], sd["std"]
