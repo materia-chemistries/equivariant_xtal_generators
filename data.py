@@ -349,6 +349,7 @@ def cifs_to_graphs_w_shifts(cif_dir,
 
             # Initialize features for padded nodes directly
             g.ndata['frac_coords'][num_nodes:] = torch.zeros((pad_nodes, g.ndata['frac_coords'].shape[1]),dtype=g.ndata['frac_coords'].dtype)
+            g.ndata['cart_coords'][num_nodes:] = torch.zeros((pad_nodes, g.ndata['cart_coords'].shape[1]),dtype=g.ndata['cart_coords'].dtype)
             g.ndata['atom_features'][num_nodes:] = torch.zeros((pad_nodes, g.ndata['atom_features'].shape[1]),dtype=g.ndata['atom_features'].dtype)
             g.ndata['atomic_numbers'][num_nodes:] = torch.zeros(pad_nodes, dtype=g.ndata['atomic_numbers'].dtype)
             g.ndata['node_class'] = torch.cat([torch.ones(num_nodes),torch.zeros(pad_nodes)]).unsqueeze(-1)

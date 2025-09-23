@@ -205,12 +205,6 @@ def compute_bond_cosines_and_cross(edges, eps=1e-12):
     bond_cosine[mask] = dot[mask] / denom[mask]
     bond_cosine = torch.clamp(bond_cosine, -1.0, 1.0)
 
-    # print('compute_bond_cosines_and_cross')
-    # print('r1: {}, r2: {}'.format(r1, r2))
-    # print('bond_cosine numerator: {}'.format(torch.sum(r1 * r2, dim=1)))
-    # print('bond_cosine denominator: {}'.format(torch.norm(r1, dim=1) * torch.norm(r2, dim=1)))
-    # bond_cosine = torch.sum(r1 * r2, dim=1) / (torch.norm(r1, dim=1) * torch.norm(r2, dim=1))
-
     cross_prod = torch.cross(r1, r2, dim=-1)
     return {"bond_angle": bond_cosine, "cross_prod": cross_prod}
 
@@ -262,6 +256,7 @@ def atom_dgl_multigraph(
     g.edata["bondlength"] = torch.norm(r_cart, dim=1).float()
     g.edata["shifts"] = shifts
     g.ndata["frac_coords"] = torch.tensor(structure.frac_coords).float()
+    g.ndata["cart_coords"] = torch.tensor(structure.cart_coords).float()
 
     if compute_line_graph:
         lg = g.line_graph(shared=True)
@@ -270,7 +265,11 @@ def atom_dgl_multigraph(
     else:
         return g
 
-def build_dgl_graphs(x_embedding, coords_embedding, lattice, real_atoms, device, max_num_nodes):
+def build_dgl_graphs(x_embedding, coords_embedding, lattice, real_atoms, cartesian_radius, device, max_num_nodes):
+    '''
+    Builds dgl graphs using coordinate and atom feature embeddings.
+    '''
+    # Graphs need at least two real atoms - accounting for edge cases (usually in the first epoch when real_atoms inaccurate).
     if torch.sum(real_atoms) == 0:
         idx = torch.randperm(40, device=real_atoms.device)[:2]  # two distinct indices
         real_atoms[idx] = 1 
@@ -280,51 +279,57 @@ def build_dgl_graphs(x_embedding, coords_embedding, lattice, real_atoms, device,
         idx = inds[1] if inds[0].item() == one_ind else inds[0]
         real_atoms[idx] = 1
 
-    src, dst, shifts, r = knn12_from_ase(coords_embedding, lattice, real_atoms)
+    # Attain edges and interatomic distances based on coordinates.
+    # Only predicted real atoms are included in edges.
+    src, dst, shifts, r = knn12_from_ase(coords_embedding, lattice, real_atoms, cartesian_radius)
     shifts, r = shifts.to(device), r.to(device)
-    pad_nodes = max_num_nodes - (max(src)+1)
-    g = dgl.graph((src, dst)).to(device)
-    if pad_nodes>0:
-        g.add_nodes(pad_nodes)
+    g = dgl.graph((src, dst), num_nodes = max_num_nodes).to(device)
+
     g.ndata["atom_features"] = x_embedding
-    if frac_coords:
-        g.ndata["frac_coords"] = coords_embedding
-        g.edata["r_frac"] = r
-    else:
-        g.ndata["cart_coords"] = coords_embedding
-        g.edata["r_cart"] = r
-    g.edata["bondlength"] = torch.linalg.norm(r, dim=-1)
+    g.ndata["frac_coords"] = coords_embedding
     g.edata["shifts"] = shifts
+
+    if cartesian_radius:
+        # g.ndata["cart_coords"] = coords_embedding
+        g.edata["r_cart"] = r
+        g.edata["bondlength"] = torch.linalg.norm(r, dim=-1)
+    else:
+        # g.ndata["frac_coords"] = coords_embedding
+        g.edata["r_frac"] = r
+        g.edata["r_cart"] = torch.zeros_like(r)
+        r_cart_approx = torch.matmul(r, lattice)
+        g.edata["bondlength"] = torch.linalg.norm(r_cart_approx, dim=-1)
 
     lg = g.line_graph(shared=True)
     lg.apply_edges(compute_bond_cosines_and_cross)
 
     return g, lg
 
-def knn12_from_ase(frac, lattice, real_atoms, k=12, cutoff=8.0, tol=1e-8):
+def knn12_from_ase(frac, lattice, real_atoms, cartesian_radius, k=12, cutoff=8.0):
     """
-    frac       : (N,3) fractional coords (torch or np)
-    lattice       : (3,3) lattice matrix (rows=a,b,c) (torch or np)
-    real_atoms : (N,) boolean mask (True=real, False=fake)
+    frac: (N,3) fractional coords 
+    lattice: (3,3) lattice matrix
+    real_atoms : (N,) boolean mask
+
     returns:
-      src    : (E,) LongTensor   (global indices 0..N-1)
+      src    : (E,) LongTensor
       dst    : (E,) LongTensor
-      shifts : (E,3) LongTensor  (integer image shifts)
-      dcart  : (E,3) FloatTensor (Cartesian displacement vectors)
+      shifts : (E,3) LongTensor (integer image shifts)
+      vecs   : (E,3) FloatTensor (displacement vectors - cartesian or fractional)
     """
-    # ensure NumPy for ASE
+    # NumPy for ASE
     frac_np = frac.detach().cpu().numpy()
     lattice_np = lattice.detach().cpu().numpy()
     mask_np = real_atoms.detach().cpu().numpy()
-    real_idx = np.flatnonzero(mask_np)
+    real_idx = np.flatnonzero(mask_np) #indices of nonzero (real) atoms
 
     # neighbor list on compact (real-only) structure
+    # i, j are local indices
     i, j, S, d = primitive_neighbor_list(
         "ijSd", pbc=[1,1,1], cell=lattice_np,
-        positions=frac_np[real_idx], cutoff=cutoff, use_scaled_positions=True
-    )
-
-    # map local -> global (no dict, no vectorize)
+        positions=frac_np[real_idx], cutoff=cutoff, use_scaled_positions=True)# use_scaled_positions=cartesian_radius)
+    # i lives in range [0, len(real_idx)]
+    # real_idx[i] maps local indices back to global indices
     gi = real_idx[i]
     gj = real_idx[j]
 
@@ -341,22 +346,24 @@ def knn12_from_ase(frac, lattice, real_atoms, k=12, cutoff=8.0, tol=1e-8):
 
         dfrac = frac_np[jj] + SS - frac_np[u]   # (k,3)
         dcart = dfrac @ lattice_np
-        dcart[np.abs(dcart) < tol] = 0.0
 
         src.extend([u]*len(jj))
         dst.extend(jj.tolist())
         shifts.append(SS)
-        vecs.append(dcart)
+        if cartesian_radius: 
+            vecs.append(dcart)
+        else:
+            vecs.append(dfrac)
 
     # to torch tensors
     assert len(src) > 0
     assert len(dst) == len(src)
     src_t    = torch.as_tensor(src, dtype=torch.long)
     dst_t    = torch.as_tensor(dst, dtype=torch.long)
-    shifts_t = torch.as_tensor(np.vstack(shifts) if shifts else np.zeros((0,3), int), dtype=torch.long)
-    dcart_t  = torch.as_tensor(np.vstack(vecs)   if vecs   else np.zeros((0,3), float),
-                               dtype=(frac.dtype if isinstance(frac, torch.Tensor) else torch.get_default_dtype()))
-    return src_t, dst_t, shifts_t, dcart_t
+    shifts_t = torch.as_tensor(np.vstack(shifts), dtype=torch.long)
+    vecs_t   = torch.as_tensor(np.vstack(vecs), dtype=torch.float)
+
+    return src_t, dst_t, shifts_t, vecs_t
 
 def get_batched_graph_adj(g):
     graphs = dgl.unbatch(g)
@@ -417,10 +424,9 @@ def compute_edge_vectors_batched(
     node2graph = torch.repeat_interleave(graph_ids, num_nodes_per_graph)    # (N_total,)
 
     if graph_type == 'atomistic':
+        df = node_feats[dst] + g.edata['shifts'].to(device) - node_feats[src]
         if cartesian_radius == False:
-            df = node_feats[dst] + g.edata['shifts'].to(device) - node_feats[src]
             r = df
-
         else:
             # 2) pick lattice for each edge (use dst node's graph id; src has same id)
             edge_graph_ids = node2graph[dst]                                        # (E,)
@@ -434,6 +440,25 @@ def compute_edge_vectors_batched(
             raise NotImplementedError("Fractional coords not implemented for line graph")
 
     return r
+
+def compute_geometry(
+    g: dgl.DGLGraph,
+    lg: dgl.DGLGraph,
+    coords: torch.Tensor
+):
+    """
+    Recompute edge vectors from node embeddings for a DGL batched graph g = dgl.batch(list_of_graphs).
+    If atomistic graph, node embeddings are "coords" with PBC (min-image).
+    If line graph node embeddings are "distance vectors".
+    """
+    device = coords.device
+    src_g, dst_g = g.edges()
+    src_lg, dst_lg = lg.edges()
+
+    r = coords[dst_g] + g.edata['shifts_cart'].to(device) - coords[src_g]
+    w = torch.cross(r[dst_lg], coords[src_lg], dim=-1)
+
+    return r, w
 
 def niggli_params_matrix(params, eps=1e-12):
     """

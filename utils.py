@@ -189,3 +189,43 @@ def plot_coord_vals(all_true_data, all_pred_data, bin_size=0.01):
 
         plt.tight_layout()
         plt.show()
+
+def plot_distance_ratios(g, coords_embedding):
+    coords = g.ndata['frac_coords'].detach().cpu()
+    coords_embedding = coords_embedding.detach().cpu()
+    real_atoms_mask = g.ndata['node_class'].detach().cpu().bool().squeeze()
+    real_coords, real_embedding = coords[real_atoms_mask], coords_embedding[real_atoms_mask]
+    print('real coords: {}, real embedding: {}'.format(real_coords, real_embedding))
+    num_real_atoms = torch.sum(real_atoms_mask).item()
+
+    if num_real_atoms > 13: # 13 or less means that at most 12 total other atoms in the unit cell (max neighbors is 12)
+        neighbors_inds = [torch.unique(g.successors(i)) for i in range(num_real_atoms)]
+        filtered_neighbors_inds = [nbrs[nbrs != i] for i, nbrs in neighbors_inds]
+        min_len = min(t.size(0) for t in filtered_neighbors_inds)
+        new_neighbors_inds = torch.stack([t[:min_len] for t in filtered_neighbors_inds])
+        real_coords_dists = real_coords.unsqueeze(1) - real_coords[new_neighbors_inds]
+        real_embedding_dists = real_embedding.unsqueeze(1) - real_embedding[new_neighbors_inds]
+    else: 
+        real_coords_dists_ = real_coords[:, None, :] - real_coords[None, :, :]
+        real_embedding_dists_ = real_embedding[:, None, :] - real_embedding[None, :, :]
+        mask = ~torch.eye(real_coords_dists_.size(0), dtype=bool).unsqueeze(-1).expand(-1, -1, real_coords_dists_.size(-1))
+        real_coords_dists = real_coords_dists_[mask].view(num_real_atoms, num_real_atoms-1,3)
+        real_embedding_dists = real_embedding_dists_[mask].view(num_real_atoms, num_real_atoms-1,3)
+    print('real_coords_dists: {}, real_embedding_dists: {}'.format(real_coords_dists, real_embedding_dists))
+    real_coords_dists_ratios = real_coords_dists[:, :, None, :] / real_coords_dists[:, None, :, :]
+    real_embedding_dists_ratios = real_embedding_dists[:, :, None, :] / real_embedding_dists[:, None, :, :]
+    diff = ((real_embedding_dists_ratios - real_coords_dists_ratios)/real_coords_dists_ratios).view(-1,3)
+    print('diff: {}'.format(diff))
+    
+    diff_np = diff.numpy()
+    fig, ax = plt.subplots(1, diff_np.shape[-1], figsize=(12, 4))
+    axes = ['x', 'y', 'z']
+    for i in range(diff_np.shape[-1]):
+        col = diff_np[:, i]
+        ax[i].hist(col, align="left")  # automatic bins
+        ax[i].set_title("{} axis".format(axes[i]))
+        ax[i].set_xlabel("% difference")
+        ax[i].set_ylabel("Count")
+    fig.suptitle("% difference in distance ratios between fractional coords and embeddings")
+    
+    return real_coords_dists_ratios, real_embedding_dists_ratios, diff

@@ -9,7 +9,7 @@ import json
 from functools import partial
 from model_utils import init_weights, split_nodes, check_weights, check_gradients, periodic_mse_loss
 from graphs import get_batched_graph_adj
-from utils import distance_matrix_loss, mae_perc_fn, classification_rate_onehot, plot_and_save_results_graphs
+from utils import distance_matrix_loss, mae_perc_fn, classification_rate_onehot, plot_and_save_results_graphs, plot_distance_ratios
 from data_utils import StandardScalerTorch, get_unscaled_lattice_params
 
 def train_test_ealignn_vae(model, train_loader, val_loader, config, save_dir = None):
@@ -79,7 +79,7 @@ def train_test_ealignn_vae(model, train_loader, val_loader, config, save_dir = N
         t = time.time()
 
         # train
-        all_losses_train, all_results_train, all_results_real_train = train_loop_ealignn_vae(config, train_loader, model, coords_criterion, atoms_criterion, node_class_criterion, lattice_criterion, optimizer, epoch, device, lattice_scaler=scaler, return_preds_targs=config.return_preds_targs)
+        all_losses_train, all_results_train, all_results_real_train, r = train_loop_ealignn_vae(config, train_loader, model, coords_criterion, atoms_criterion, node_class_criterion, lattice_criterion, optimizer, epoch, device, lattice_scaler=scaler, return_preds_targs=config.return_preds_targs)
         losses_train, coords_losses_train, node_class_losses_train, node_class_losses_train, lattice_losses_train, kl_div_losses_train = all_losses_train
         coords_mae_train, coords_mae_perc_train, coords_zeros_mae_train, coords_mae_perc_zeros_train, coords_non_zeros_mae_train, coords_non_zeros_mae_perc_train, correct_rate_node_class, tpr_node_class_train, tnr_adj_matx_train, lattice_lengths_mae_train, lattice_angles_mae_train, lattice_lengths_mae_perc_train, lattice_angles_mae_perc_train = all_results_train
         coords_mae_real_train, coords_mae_perc_real_train, coords_zeros_mae_real_train, coords_mae_perc_zeros_real_train, coords_non_zeros_mae_real_train, coords_non_zeros_mae_perc_real_train = all_results_real_train
@@ -147,6 +147,8 @@ def train_test_ealignn_vae(model, train_loader, val_loader, config, save_dir = N
         with open(os.path.join(full_save_dir, 'train_config.json'), "w") as json_file:
             json.dump(config, json_file, indent=4)
 
+    return r
+
 def train_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criterion, node_class_criterion, lattice_criterion, optimizer, epoch, device, lattice_scaler=None, return_preds_targs=False):
     coords_losses = []
     atoms_losses = []
@@ -195,7 +197,7 @@ def train_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criter
 
         g, lg, lattice, lattice_params = g.to(device), lg.to(device), lattice.to(device).float(), lattice_params.to(device).float()
 
-        atoms_recon_logits, frac_coords_recon, real_atoms_probs, lattice_params_pred, x_mu, x_logvar, coords_mu, coords_logvar = model(g, lg, lattice)
+        atoms_recon_logits, frac_coords_recon, real_atoms_probs, lattice_params_pred, x_mu, x_logvar, coords_mu, coords_logvar, r = model(g, lg, lattice)
         # print('checking model weights after forward')
         # check_weights(model)
 
@@ -345,7 +347,7 @@ def train_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criter
     all_results_real = (coords_maes_real, coords_mae_percs_real, coords_zeros_maes_real, coords_mae_perc_zeross_real, coords_non_zeros_maes_real, coords_non_zeros_mae_percs_real)
 
     print('TRAIN - Epoch: {}, LR: {}'.format(epoch, lr))
-    print('Loss: {}, Coords Loss: {}, KL Div Loss: {}, Node Class Loss: {}, Adj Matx Loss: {}, Lattice Loss: {}'.format(losses, coords_losses, kl_div_losses, atoms_losses, node_class_losses, lattice_losses))
+    print('Loss: {}, Coords Loss: {}, KL Div Loss: {}, Atoms Loss: {}, Node Class Loss: {}, Lattice Loss: {}'.format(losses, coords_losses, kl_div_losses, atoms_losses, node_class_losses, lattice_losses))
     print('Coords MAE: {}, Real Coords MAE: {}, Real Non-Zero Coords % MAE: {}'.format(coords_maes, coords_maes_real, coords_non_zeros_mae_percs_real))
     print('Atoms Pred Rate: {} ({}/{})'.format(correct_rate_atoms, avg_num_correct_atoms, avg_num_atoms))
     print('Node Class TPR: {} ({}/{}), Node Class TNR: {} ({}/{})'.format(tpr_node_class, avg_num_tp_nodes, avg_num_p_nodes, tnr_node_class, avg_num_tn_nodes, avg_num_n_nodes))
@@ -356,7 +358,9 @@ def train_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criter
     print("coords_logvar mean:", coords_logvar.mean().item(), "coords_logvar std:", coords_logvar.std().item())
     print('')
 
-    return all_losses, all_results, all_results_real
+    # real_coords_dists_ratios, real_embedding_dists_ratios, diff = plot_distance_ratios(g, coords_mu)
+
+    return all_losses, all_results, all_results_real, r
 
 def test_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criterion, node_class_criterion, lattice_criterion, optimizer, epoch, device, lattice_scaler=None, return_preds_targs=False):
     coords_losses = []
@@ -393,7 +397,7 @@ def test_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criteri
     total_true_negatives_node_class = 0
     total_total_negatives_node_class = 0
 
-    model.train()
+    model.eval()
     targets = []
     preds = []
     lr = optimizer.param_groups[0]['lr']
@@ -402,7 +406,7 @@ def test_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criteri
 
             g, lg, lattice, lattice_params = g.to(device), lg.to(device), lattice.to(device).float(), lattice_params.to(device).float()
 
-            atoms_recon_logits, frac_coords_recon, real_atoms_probs, lattice_params_pred, x_mu, x_logvar, coords_mu, coords_logvar = model(g, lg, lattice)
+            atoms_recon_logits, frac_coords_recon, real_atoms_probs, lattice_params_pred, x_mu, x_logvar, coords_mu, coords_logvar, r = model(g, lg, lattice)
 
             atoms_recon_class = torch.argmax(F.softmax(atoms_recon_logits, dim=-1), dim=-1)
             atoms_loss = atoms_criterion(atoms_recon_logits, g.ndata['atomic_numbers'].long())
@@ -522,7 +526,7 @@ def test_loop_ealignn_vae(config, loader, model, coords_criterion, atoms_criteri
         all_results_real = (coords_maes_real, coords_mae_percs_real, coords_zeros_maes_real, coords_mae_perc_zeross_real, coords_non_zeros_maes_real, coords_non_zeros_mae_percs_real)
 
         print('TEST - Epoch: {}, LR: {}'.format(epoch, lr))
-        print('Loss: {}, Coords Loss: {}, KL Div Loss: {}, Node Class Loss: {}, Adj Matx Loss: {}, Lattice Loss: {}'.format(losses, coords_losses, kl_div_losses, atoms_losses, node_class_losses, lattice_losses))
+        print('Loss: {}, Coords Loss: {}, KL Div Loss: {}, Atoms Loss: {}, Node Class Loss: {}, Lattice Loss: {}'.format(losses, coords_losses, kl_div_losses, atoms_losses, node_class_losses, lattice_losses))
         print('Coords MAE: {}, Real Coords MAE: {}, Real Non-Zero Coords % MAE: {}'.format(coords_maes, coords_maes_real, coords_non_zeros_mae_percs_real))
         print('Atoms Pred Rate: {} ({}/{})'.format(correct_rate_atoms, avg_num_correct_atoms, avg_num_atoms))
         print('Node Class TPR: {} ({}/{}), Node Class TNR: {} ({}/{})'.format(tpr_node_class, avg_num_tp_nodes, avg_num_p_nodes, tnr_node_class, avg_num_tn_nodes, avg_num_n_nodes))

@@ -14,12 +14,16 @@ class BaseSettings(PydanticBaseSettings):
 class ALIGNNConfig(BaseSettings):
     """Hyperparameter schema for jarvisdgl.models.alignn."""
 
-    alignn_layers: int = 4
-    gcn_layers: int = 4
+    encoder_alignn_layers: int = 4
+    encoder_gcn_layers: int = 4
+    decoder_alignn_layers: int = 4
+    decoder_gcn_layers: int = 4
+    cartesian_radius: bool = True
     lattice_predictor_layers: int = 3
     property_predictor_layers: int = 3
     atom_input_features: int = 92
     edge_input_features: int = 80
+    coords_input_features: int = 20
     triplet_input_features: int = 40
     embedding_features: int = 64
     hidden_features: int = 256
@@ -64,7 +68,6 @@ class TrainingConfig(BaseSettings):
     weight_decay: float = 0
     learning_rate: float = 1e-2
     num_neighbors: int = 12
-    cartesian_radius: bool = True
     lattice_type: Literal["matrix", "params", "scaled params"] = "scaled params"
 
     return_preds_targs: bool = False
