@@ -6,38 +6,6 @@ import pandas as pd
 import numpy as np
 import os
 
-def distance_matrix_loss(pred_coords, true_coords):
-    # Compute pairwise distance matrices
-    pred_dists = torch.cdist(pred_coords, pred_coords)
-    true_dists = torch.cdist(true_coords, true_coords)
-    return F.mse_loss(pred_dists, true_dists)
-    
-def create_extended_adj_batched(all_extended_neighbor_inds):
-    """
-    Create batched adjacency matrices from batched neighbor index tensors.
-
-    Args:
-        all_extended_neighbor_inds: torch.Tensor of shape (B, N, M), neighbor indices per node.
-        max_nodes: int, the index used for padding (ignored in adjacency).
-
-    Returns:
-        adj: torch.Tensor of shape (B, N, N), dense adjacency matrices.
-    """
-    B, N, M = all_extended_neighbor_inds.shape
-    device = all_extended_neighbor_inds.device
-    src = torch.arange(N, device=device).view(1, N, 1).expand(B, N, M).reshape(B, -1)
-    dst = all_extended_neighbor_inds.reshape(B, -1)
-    mask = (src != N-1) & (dst != N-1)
-    adj = torch.zeros((B, N, N), device=device).float()
-
-    # Scatter ones into adjacency for each batch
-    for b in range(B):
-        valid_src = src[b][mask[b]]
-        valid_dst = dst[b][mask[b]]
-        adj[b, valid_src, valid_dst] = 1.0
-
-    return adj
-
 def mae_perc_fn(pred, true, epsilon = 0.01):
     mae = torch.mean(torch.abs(pred-true))
     mae_perc = 100*torch.mean(mae/(true+epsilon))

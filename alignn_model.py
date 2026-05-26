@@ -11,7 +11,7 @@ from typing import Literal
 from torch import nn
 from torch.nn import functional as F
 
-from model_utils import select_latent_neighbors_simple
+from model_utils import select_latent_neighbors_simple, cart_to_frac
 from graphs import build_dgl_graphs, compute_edge_vectors_batched, compute_geometry
 
 class RBFExpansion(nn.Module):
@@ -29,17 +29,17 @@ class RBFExpansion(nn.Module):
         self.vmin = vmin
         self.vmax = vmax
         self.bins = bins
-        # self.register_buffer(
-        #     "centers", torch.linspace(self.vmin, self.vmax, self.bins)
-        # )
-        self.centers = torch.linspace(self.vmin, self.vmax, self.bins)
+        self.register_buffer(
+            "centers", torch.linspace(self.vmin, self.vmax, self.bins)
+        )
+        # self.centers = torch.linspace(self.vmin, self.vmax, self.bins)
         self.centers.requires_grad = False
 
         if lengthscale is None:
             # SchNet-style
             # set lengthscales relative to granularity of RBF expansion
             self.lengthscale = np.diff(self.centers).mean()
-            self.gamma = 1 / self.lengthscale
+            self.gamma = 1 / (self.lengthscale ** 2)
 
         else:
             self.lengthscale = lengthscale
@@ -63,7 +63,7 @@ class CoordRBFExpansion(nn.Module):
         self.gamma = 1.0 / (lengthscale ** 2)
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        c = self.centers.to(coords)                       # (B,)
+        c = self.centers.to(coords.device)                       # (B,)
         feats = [torch.exp(-self.gamma * (coords[..., i:i+1] - c) ** 2) for i in range(3)]
         return torch.cat(feats, dim=-1)
 
@@ -89,8 +89,8 @@ class MLPLayer(nn.Module):
         """Linear, Batchnorm, silu layer."""
         return self.layer(x)
 
-class EquivariantEdgeGatedGraphConv(nn.Module):
-    def __init__(self, config, input_features, output_features, graph_type, residual = True):
+class EdgeGatedGraphConv(nn.Module):
+    def __init__(self, config, input_features, output_features, residual = True):
         super().__init__()
         self.config = config
         self.residual = residual
@@ -103,53 +103,28 @@ class EquivariantEdgeGatedGraphConv(nn.Module):
         self.src_update = nn.Linear(input_features, output_features)
         self.dst_update = nn.Linear(input_features, output_features)
 
-        self.coord_mlp = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(input_features, output_features),
-            nn.SiLU(),
-            nn.Linear(output_features, 1),  # Scalar weight for edge vector update
-        )
-
         self.bn_nodes = nn.LayerNorm(output_features)
         self.bn_edges = nn.LayerNorm(output_features)
-
-        self.graph_type = graph_type
 
     def forward(
         self,
         g: dgl.DGLGraph,
         node_feats: torch.Tensor,         # shape: (N, F)
         edge_feats: torch.Tensor,         # shape: (E, F)
-        coords: torch.Tensor,             # shape: (N, 3), atomic positions
-        lattice: torch.Tensor,            # shape: (3, 3), lattice matrix
     ):
         g = g.local_var()
 
         src, dst = g.edges()
-        neighbor_coords = coords[dst] + g.edata['shifts']
-        print("input coords: {}".format(coords))
-
-        # Edge attention (scalar update)
-        # print('node_feats scale: {}, {}'.format(node_feats.min().item(), node_feats.max().item()))
-        # print('edge_feats scale: {}, {}'.format(edge_feats.min().item(), edge_feats.max().item()))
         g.ndata["e_src"] = self.src_gate(node_feats)
         g.ndata["e_dst"] = self.dst_gate(node_feats)
         g.apply_edges(fn.u_add_v("e_src", "e_dst", "e_nodes"))
-        # print('edge_feats: {}'.format(edge_feats))
-        # print("g.edata['e_nodes']: {}".format(g.edata['e_nodes']))
         m = g.edata.pop("e_nodes") + self.edge_gate(edge_feats)
-        print('m: {}'.format(m))
-        # print('m scale: {}, {}'.format(m.min().item(), m.max().item()))
 
         g.edata["sigma"] = torch.sigmoid(m)
-
-        # Node scalar feature update
         g.ndata["Bh"] = self.dst_update(node_feats)
         g.update_all(fn.u_mul_e("Bh", "sigma", "m"), fn.sum("m", "sum_sigma_h"))
         g.update_all(fn.copy_e("sigma", "m"), fn.sum("m", "sum_sigma"))
         g.ndata["h"] = g.ndata["sum_sigma_h"] / (g.ndata["sum_sigma"] + 1e-6)
-        # print('g.ndata["sum_sigma"] scale: {}, {}'.format(g.ndata["sum_sigma"].min().item(), g.ndata["sum_sigma"].max().item()))
-        # print('g.ndata["sum_sigma_h"] scale: {}, {}'.format(g.ndata["sum_sigma_h"].min().item(), g.ndata["sum_sigma_h"].max().item()))
 
         x = self.src_update(node_feats) + g.ndata.pop("h")
         x = F.silu(self.bn_nodes(x))
@@ -159,9 +134,9 @@ class EquivariantEdgeGatedGraphConv(nn.Module):
             x = node_feats + x
             y = edge_feats + y
 
-        return x, y, coords, r
+        return x, y, m
 
-class EquiviariantALIGNNConv(nn.Module):
+class ALIGNNConv(nn.Module):
     """Line graph update."""
 
     def __init__(
@@ -172,8 +147,8 @@ class EquiviariantALIGNNConv(nn.Module):
     ):
         """Set up ALIGNN parameters."""
         super().__init__()
-        self.node_update = EquivariantEdgeGatedGraphConv(config, in_features, out_features, 'atomistic')
-        self.edge_update = EquivariantEdgeGatedGraphConv(config, out_features, out_features, 'line')
+        self.node_update = EdgeGatedGraphConv(config, in_features, out_features)
+        self.edge_update = EdgeGatedGraphConv(config, out_features, out_features)
 
     def forward(
         self,
@@ -182,10 +157,6 @@ class EquiviariantALIGNNConv(nn.Module):
         x: torch.Tensor,
         y: torch.Tensor,
         z: torch.Tensor,
-        coords: torch.Tensor,
-        r: torch.Tensor,
-        w: torch.Tensor,
-        lattice: torch.Tensor
     ):
         """Node and Edge updates for ALIGNN layer.
 
@@ -195,52 +166,78 @@ class EquiviariantALIGNNConv(nn.Module):
         """
         g = g.local_var()
         lg = lg.local_var()
-        # Edge-gated graph convolution update on crystal graph
+        # Convolution on atomistic graph
         # print('ALIGNN NODE UPDATE')
-        x, m, coords, r = self.node_update(g, x, y, coords, r, lattice)
+        x, m, m_r = self.node_update(g, x, y)
 
         # print('ALIGNN EDGE UPDATE')
-        # Edge-gated graph convolution update on crystal graph
-        y, z, r, w = self.edge_update(lg, m, z, r, w, lattice)
+        # Convolution on line graph
+        y, z, m_w = self.edge_update(lg, m, z)
 
-        return x, y, z, coords, r, w
+        return x, y, z, m_r, m_w # m_r, m_w are coefficients used in equivariant updates
 
 class EquivariantUpdate(nn.Module):
-    def __init__(self):
+    def __init__(self, mlp_layers, features):
         super().__init__()
+        self.coord_mlp = nn.Sequential(*[m for _ in range(mlp_layers - 1) 
+                            for m in (nn.SiLU(), nn.Linear(features, features))],
+                            nn.SiLU(), nn.Linear(features, 1))
 
-    def forward(g, node_feats, edge_feats, invariant_m):
+    def forward(
+        self,
+        g: dgl.DGLGraph,
+        node_feats: torch.Tensor,
+        edge_feats: torch.Tensor,
+        invariant_m: torch.Tensor
+    ):
         g = g.local_var()
+        print('input node_feats: {}'.format(node_feats))
 
         m_weights = self.coord_mlp(invariant_m)  # shape: (E, 1)
-        g.ndata["coords_src"] = node_feats
-        g.ndata["coords_dst"] = node_feats
-        g.apply_edges(fn.u_add_v("coords_src", "coords_dst", "coords_m"))
-        m = m_weights * (g.edata.pop("coords_m") + edge_feats)
+        # g.ndata["coords_src"] = node_feats
+        # g.ndata["coords_dst"] = node_feats
+        # g.apply_edges(fn.u_add_v("coords_src", "coords_dst", "coords_m"))
+        # m = m_weights * (g.edata.pop("coords_m") + edge_feats)
+        # m = m / (m.norm(dim=-1, keepdim=True) + 1e-8)
+        m = m_weights * edge_feats
         m = m / (m.norm(dim=-1, keepdim=True) + 1e-8)
         g.edata["m"] = m
-        g.update_all(fn.copy_e("m", "m"), fn.mean("m", "node_updates"))
-
+        g.update_all(fn.copy_e("m", "m_"), fn.mean("m_", "node_updates"))
+        print('g.ndata["node_updates"]: {}'.format(g.ndata["node_updates"]))
         node_feats = node_feats + g.ndata["node_updates"]
+        print('output node_feats: {}'.format(node_feats))
 
         return node_feats
 
-class EquivariantALIGNN(nn.Module):
-    def __init__(self):
+class EquivariantGeoALIGNN(nn.Module):
+    def __init__(self, config):
         super().__init__()
-        self.node_update = EquivariantUpdate()
-        self.edge_update = EquivariantUpdate()
+        self.node_update = EquivariantUpdate(config.model.eq_mlp_layers, config.model.hidden_features)
+        self.edge_update = EquivariantUpdate(config.model.eq_mlp_layers, config.model.hidden_features)
 
-    def forward(g, lg, coords, r, w, invariant_m_r, invariant_m_w):
+    def forward(
+        self, 
+        g: dgl.DGLGraph, 
+        lg: dgl.DGLGraph, 
+        coords: torch.Tensor, 
+        r: torch.Tensor, 
+        w: torch.Tensor, 
+        invariant_m_r: torch.Tensor, 
+        invariant_m_w: torch.Tensor,
+        lattice: torch.Tensor
+    ):
         g = g.local_var()
         lg = lg.local_var()
 
+        print('######### EQUIVARIANT EDGE UPDATE ############')
         r = self.edge_update(lg, r, w, invariant_m_w)
-        coords = self.node_update(g, coords, r, invariant_m_w)
+        print('######### EQUIVARIANT NODE UPDATE ############')
+        coords = self.node_update(g, coords, r, invariant_m_r)
 
-        r, w = compute_geometry(coords, lattice)
+        r, w = compute_geometry(g, lg, coords, lattice)
+        print('r after recomputing geometry: {}'.format(r))
 
-
+        return coords, r, w
 
 class EquALIGNN(nn.Module):
     """Atomistic Line graph network.
@@ -267,17 +264,7 @@ class EquALIGNN(nn.Module):
                 bins=config.model.edge_input_features,
             ),
             MLPLayer(config.model.edge_input_features, config.model.embedding_features),
-            MLPLayer(config.model.embedding_features, config.model.hidden_features),
-        )
-        # self.src_coords_embedding = nn.Sequential(
-        #     CoordRBFExpansion(bins_per_dim=config.model.coords_input_features), 
-        #     MLPLayer(3*config.model.coords_input_features, config.model.embedding_features)
-        # )
-        # self.dst_coords_embedding = nn.Sequential(
-        #     CoordRBFExpansion(bins_per_dim=config.model.coords_input_features), 
-        #     MLPLayer(3*config.model.coords_input_features, config.model.embedding_features)
-        # )
-        # self.combined_edge_embedding = MLPLayer(3*config.model.embedding_features, config.model.hidden_features)
+            MLPLayer(config.model.embedding_features, config.model.hidden_features))
         
         self.angle_embedding = nn.Sequential(
             RBFExpansion(
@@ -291,7 +278,7 @@ class EquALIGNN(nn.Module):
 
         self.alignn_layers = nn.ModuleList(
             [
-                EquivariantALIGNNConv(
+                ALIGNNConv(
                     config,
                     config.model.hidden_features,
                     config.model.hidden_features,
@@ -300,11 +287,21 @@ class EquALIGNN(nn.Module):
                                     else config.model.decoder_alignn_layers)
             ]
         )
+
+        self.eq_geo_layers = nn.ModuleList(
+            [
+                EquivariantGeoALIGNN(config)
+                for idx in range(config.model.encoder_alignn_layers if model_type == 'encoder' 
+                    else config.model.decoder_alignn_layers)
+            ]
+        )
         
         self.gcn_layers = nn.ModuleList(
             [
-                EquivariantEdgeGatedGraphConv(
-                    config, config.model.hidden_features, config.model.hidden_features, 'atomistic'
+                EdgeGatedGraphConv(
+                    config, 
+                    config.model.hidden_features, 
+                    config.model.hidden_features
                 )
                 for idx in range(config.model.encoder_gcn_layers if model_type == 'encoder' 
                                     else config.model.decoder_gcn_layers)
@@ -333,45 +330,27 @@ class EquALIGNN(nn.Module):
         g = g.local_var()
         lg = lg.local_var()
 
-        # initial node features: atom feature network...
+        # invariant features
         x = g.ndata.pop("atom_features")
         if self.model_type == 'encoder':
             x = self.atom_embedding(x)
-
-        # initial bond features
-        coords = g.ndata.pop("frac_coords").float()
-        # src_coords = coords[src]
-        # print('edges: {}'.format(torch.cat([src.unsqueeze(1), dst.unsqueeze(1)], dim = -1)))
-        # print('coords[dst]: {}'.format(coords[dst]))
-        # print('dst_coords: {}'.format(dst_coords))
         y = g.edata.pop("bondlength")
         y = self.edge_embedding(y)
-        # src_coords_emb = self.src_coords_embedding(src_coords)
-        # dst_coords_emb = self.dst_coords_embedding(dst_coords)
-        # print('src_coords_emb: {}'.format(src_coords_emb))
-        # print('dst_coords_emb: {}'.format(dst_coords_emb))
-        # y = self.combined_edge_embedding(torch.cat([y, src_coords_emb, dst_coords_emb], dim = -1))
-        # print('y: {}'.format(y))
-
-        if self.config.model.cartesian_radius: 
-            r = g.edata.pop("r_cart")
-        else:
-            r = g.edata.pop("r_frac")
-
-        # angle features (fixed)
         z = self.angle_embedding(lg.edata.pop("bond_angle"))
+
+        # equivariant features
+        coords = g.ndata.pop("cart_coords").float()
+        r = g.edata.pop("r_cart")
         w = lg.edata.pop("cross_prod")
-        # print('EquALIGNN MODEL TYPE: {}'.format(self.model_type))
-        # print('z scale: {}, {}'.format(z.min().item(), z.max().item()))
-        # print('w scale: {}, {}'.format(w.min().item(), w.max().item()))
         
         # ALIGNN updates: update node, edge, triplet features
-        for i, alignn_layer in enumerate(self.alignn_layers):
-            x, y, z, coords, r, w = alignn_layer(g, lg, x, y, z, coords, r, w, lattice)
+        for i, (alignn_layer, eq_geo_layer) in enumerate(zip(self.alignn_layers, self.eq_geo_layers)):
+            x, y, z, m_r, m_w = alignn_layer(g, lg, x, y, z)
+            coords, r, w = eq_geo_layer(g, lg, coords, r, w, m_r, m_w, lattice)
 
         # gated GCN updates: update node, edge features
         for j, gcn_layer in enumerate(self.gcn_layers):
-            x, y, coords, r = gcn_layer(g, x, y, coords, lattice)
+            x, y, m_r = gcn_layer(g, x, y)
 
         # readouts
         if self.model_type == 'encoder':
@@ -381,7 +360,6 @@ class EquALIGNN(nn.Module):
             # logvar should be invariant
             x_logvar = self.x_to_logvar(x)
             coords_logvar = self.coords_to_logvar(coords)
-            # logvar = self.logvar_mlp(torch.cat([x_logvar, coords_logvar], dim = -1))
             x_logvar = torch.clamp(x_logvar, min=-10.0, max=10.0)
             coords_logvar = torch.clamp(coords_logvar, min=-10.0, max=10.0)
 
@@ -389,9 +367,10 @@ class EquALIGNN(nn.Module):
 
         elif self.model_type == 'decoder':
             x = self.atoms_predictor(x)
-            coords = coords % 1.0
+            # coords = coords % 1.0
             return x, coords
     
+
 class PoolAndPredict(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -426,27 +405,31 @@ class EquALIGNNDecoder(nn.Module):
 
     def forward(self, z_x, z_coords, lattice):
         # split z back to x and coords
-        z_x = z_x.view(-1, self.config.max_num_atoms, self.config.model.latent_features) # B, N, F
+        z_x = z_x.view(-1, self.config.max_num_atoms, self.config.model.latent_features)
         z_coords = z_coords.view(-1, self.config.max_num_atoms, 3) # B, N, F
 
         # target, lattice, and connectivity prediction
         target_pred, lattice_pred, real_atoms_probs = self.graph_predictor(z_x)
-        real_atoms_pred = (real_atoms_probs > 0.5).view(-1, self.config.max_num_atoms)
+        mask = (real_atoms_probs > 0.5).detach().squeeze(-1)          # (B, N) bool
 
-        z_coords = real_atoms_pred.unsqueeze(-1) * z_coords
-        print('z_coords: {}'.format(z_coords))
+        # gate coords without in-place ops; keep grads out of mask
+        z_coords = z_coords * mask.unsqueeze(-1).to(z_coords.dtype)   # (B, N, 3)
 
-        # on the fly graph construction
-        dgl_graphs = [build_dgl_graphs(z_x[i], z_coords[i], lattice[i], real_atoms_pred[i], 
-                                        self.config.model.cartesian_radius, z_x.device, self.config.max_num_atoms) 
-                                        for i in range(self.config.batch_size)]
+        # on-the-fly graph construction (use actual batch size)
+        B = z_x.size(0)
+        dgl_graphs = [build_dgl_graphs(z_x[i], z_coords[i], lattice[i], mask[i],
+                self.config.model.cartesian_radius, z_x.device, self.config.max_num_atoms) for i in range(B)]
         g_recon, lg_recon = zip(*dgl_graphs)
         g_recon = dgl.batch(g_recon).local_var()
         lg_recon = dgl.batch(lg_recon).local_var()
 
         atoms_recon, coords_recon = self.graph_decoder(g_recon, lg_recon, lattice)
+        frac_coords_recon = cart_to_frac(coords_recon, lattice, self.config.max_num_atoms)
 
-        return atoms_recon, coords_recon, real_atoms_probs, lattice_pred
+        print('coords_recon: {}'.format(coords_recon))
+        print('frac_coords_recon: {}'.format(frac_coords_recon))
+
+        return atoms_recon, frac_coords_recon, real_atoms_probs, lattice_pred
 
 class EquALIGNNVAE(nn.Module):
     def __init__(self, config):
@@ -467,6 +450,5 @@ class EquALIGNNVAE(nn.Module):
         z_x = self.reparameterize(x_mu, x_logvar)
         z_coords = self.reparameterize(coords_mu, coords_logvar)
         atoms_recon, coords_recon, real_atoms_probs, lattice_pred = self.decoder(z_x, z_coords, lattice)
-        print('coords_recon: {}'.format(coords_recon))
 
         return atoms_recon, coords_recon, real_atoms_probs, lattice_pred, x_mu, x_logvar, coords_mu, coords_logvar, r

@@ -12,18 +12,20 @@
     "encoder_weight_init": "kaiming normal",
     "decoder_weight_init": "kaiming normal",
     "max_num_atoms": 40,
-    "num_atom_types": 95,
+    "num_atom_types": 100,
     "num_neighbors": 12,
     "lattice_type": "scaled params",
     "return_preds_targs":false,
+    "max_lattice_length":20.0,
+    "min_lattice_angle":60.0,
+    "max_lattice_angle":120.0,
     "model": {
-        "encoder_alignn_layers": 0,
-        "encoder_gcn_layers": 1,
-        "decoder_alignn_layers": 0,
-        "decoder_gcn_layers": 3,
-        "cartesian_radius": true,
-        "lattice_predictor_layers": 3,
-        "property_predictor_layers": 3,
+        "gen_alignn_layers": 4,
+        "gen_gcn_layers": 4,
+        "disc_alignn_layers": 2,
+        "disc_gcn_layers": 2,
+        "eq_mlp_layers": 1,
+        "init_predictor_layers": 3,
         "atom_input_features": 92,
         "edge_input_features": 80,
         "coords_input_features": 20,
@@ -31,6 +33,7 @@
         "embedding_features": 64,
         "hidden_features": 256,
         "latent_features": 64,
-        "num_targets": 1
+        "num_targets": 1,
+        "disc_iters": 5
     }
 }

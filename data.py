@@ -285,7 +285,7 @@ def cifs_to_graphs_w_shifts(cif_dir,
                 structure = s_prim.get_reduced_structure(reduction_algo="niggli")
                 composition = str(structure.composition.reduced_composition)
                 lattice_mat = structure.lattice.matrix
-                lattice_params = structure.lattice.parameters
+                lattice_params = structure.lattice.parameters # contains (a, b, c, alpha, beta, gamma), where alpha, beta, gamma are in degrees
 
             num_nodes = structure.frac_coords.shape[0]
             targets = torch.tensor([float(formation_energy), float(bandgap)]).float()

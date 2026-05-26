@@ -240,7 +240,9 @@ class StandardScalerTorch:
         self.mean, self.std = m.detach(), s.detach()
 
     def to(self, device):
-        self.mean = self.mean.to(device); self.std = self.std.to(device); return self
+        self.mean = self.mean.to(device)
+        self.std = self.std.to(device)
+        return self
 
     def transform(self, X):           # (N,6)
         return (X - self.mean) / self.std
